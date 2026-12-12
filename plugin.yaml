@@ -10,5 +10,6 @@ tags:
   - local
 provides_tools:
   - vault_memory
+requires_hermes: ">=0.22"
 requires_env:
   - OBSIDIAN_VAULT_PATH

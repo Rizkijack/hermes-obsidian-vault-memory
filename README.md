@@ -2,6 +2,8 @@
 
 Memory provider plugin for [Hermes Agent](https://github.com/NousResearch/hermes-agent) that uses an **Obsidian vault** as the agent's long-term memory store.
 
+> **Naming note — which "Obsidian"?** "Obsidian" here refers to a *vault*: a folder of Markdown notes as used by the [Obsidian](https://obsidian.md) note-taking app (by Dynalist). This plugin is **not affiliated with Obsidian or Dynalist**, and the Obsidian desktop app is **not required or bundled** — only the vault folder matters (any Markdown folder following the layout below works; a `.obsidian` directory simply marks it as available). Not to be confused with the separate `obsidian-memory` dashboard plugin (different author, different purpose: browsing/editing notes from the Hermes dashboard) or the `mdvault` marketplace plugin (a different memory provider).
+
 Your `MEMORY.md` / `USER.md` and long-running context documents (e.g. `AGENTS.md`) live as ordinary Markdown notes in the vault and can span multiple interconnected parts (`MEMORY_Part2.md`, `MEMORY_Part3.md`, …) linked with Obsidian wikilinks. The provider loads the whole chain as one memory.
 
 ## Features
