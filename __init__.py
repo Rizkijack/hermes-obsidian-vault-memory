@@ -22,6 +22,8 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_VAULT = str(Path.home() / "Documents" / "Obsidian Vault")
 
+ENTRY_DELIMITER = "\n§\n"  # same format as the Hermes built-in store; vendored to avoid private imports
+
 _VAULT_MEMORY_SCHEMA = {
     "name": "vault_memory",
     "description": (
@@ -539,7 +541,6 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
             except OSError as exc:
                 logger.warning("vault memory read failed (%s): %s", p, exc)
         if fmt == "delimited":
-            from tools.memory_tool_store import ENTRY_DELIMITER
             entries = []
             for t in texts:
                 entries.extend([e.strip("\n ") for e in t.split(ENTRY_DELIMITER) if e.strip("\n ")])
@@ -550,7 +551,6 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
         text = self._read_target(target)
         if not text:
             return []
-        from tools.memory_tool_store import ENTRY_DELIMITER
         return [e for e in text.split(ENTRY_DELIMITER) if e.strip()]
 
     def _scan(self) -> None:
