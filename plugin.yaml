@@ -1,0 +1,14 @@
+name: obsidian-vault-memory
+version: 1.2.0
+description: "Obsidian Vault as the read/write memory provider — MEMORY.md/USER.md and context notes live in the vault."
+author: Justshrimp
+license: MIT
+tags:
+  - obsidian
+  - memory
+  - vault
+  - local
+provides_tools:
+  - vault_memory
+requires_env:
+  - OBSIDIAN_VAULT_PATH
