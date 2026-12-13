@@ -7,11 +7,14 @@ wikilinks. The provider reads all connected parts seamlessly into memory and too
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
 import re
 import threading
+import time
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -170,6 +173,10 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
     def __init__(self) -> None:
         self._vault = _resolve_vault_path()
         self._last_signature: Dict[str, str] = {}
+        self._file_sigs: Dict[str, str] = {}
+        self._prompt_snapshot = ""
+        self._snapshot_budget_chars = 8000
+        self._logged_turn_keys: set = set()
         self._session_id = ""
         self._agent_context = ""
         self._index_cache: List[Dict[str, str]] = []
@@ -199,6 +206,7 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
         self._session_id = session_id or ""
         self._agent_context = str(kwargs.get("agent_context") or "")
         self._scan()
+        self._prompt_snapshot = self._build_snapshot()
         logger.info("obsidian-vault memory active: %s", self._vault)
 
     def shutdown(self) -> None:
@@ -207,16 +215,11 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
     def system_prompt_block(self) -> str:
         if not self.is_available():
             return ""
-        mem = self._read_target("memory")
-        usr = self._read_target("user")
-        parts = []
-        if mem:
-            parts.append("MEMORY (Obsidian Vault)\n" + mem)
-        if usr:
-            parts.append("USER PROFILE (Obsidian Vault)\n" + usr)
-        return ("\n" + "-" * 40 + "\n").join(parts)
+        if not self._prompt_snapshot:
+            self._prompt_snapshot = self._build_snapshot()
+        return self._prompt_snapshot
 
-    # -- per-turn recall (prefetch) + automatic session log (sync_turn) ----
+    # -- per-turn recall (prefetch) ------------------------------------------
 
     def _index_signature(self) -> str:
         bits = []
@@ -316,6 +319,41 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
             with path.open("a", encoding="utf-8") as fh:
                 fh.write(block)
 
+    def _log_turn_once(self, user_content: str, assistant_content: str, session_id: str = "") -> bool:
+        sid = session_id or self._session_id
+        key_src = f"{(user_content or '')[:200]}\x00{(assistant_content or '')[:200]}"
+        key = hashlib.sha256(key_src.encode("utf-8", "ignore")).hexdigest()[:16] + ":" + sid
+        if key in self._logged_turn_keys:
+            return False
+        self._logged_turn_keys.add(key)
+        self._turn_count += 1
+        ts = datetime.now().strftime("%H:%M:%S")
+        u = (user_content or "")[:600]
+        a = (assistant_content or "")[:1000]
+        self._append_session_log(
+            sid,
+            f"\n## Turn {self._turn_count} \u00b7 {ts}\n**User:** {u}\n\n**Assistant:** {a}\n",
+        )
+        return True
+
+    def _on_post_llm_call(self, session_id: str = "", user_message: Any = None,
+                          assistant_response: Any = None, **_) -> None:
+        """Plugin hook (post_llm_call): capture completed turns independently
+        of the MemoryManager sync path. Deduped against sync_turn by content
+        hash, so whichever path fires first wins and the other is a no-op."""
+        try:
+            if not self._is_primary():
+                return
+
+            def _flat(v: Any) -> str:
+                if isinstance(v, list):
+                    return "\n".join(str(p.get("text", "")) for p in v if isinstance(p, dict))
+                return str(v or "")
+
+            self._log_turn_once(_flat(user_message), _flat(assistant_response), session_id or self._session_id)
+        except Exception as exc:
+            logger.warning("obsidian post_llm_call log failed: %s", exc)
+
     def sync_turn(
         self, user_content: str, assistant_content: str, *,
         session_id: str = "", messages: Optional[List[Dict[str, Any]]] = None,
@@ -324,14 +362,7 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
         if not self._is_primary():
             return
         try:
-            self._turn_count += 1
-            ts = datetime.now().strftime("%H:%M:%S")
-            u = (user_content or "")[:600]
-            a = (assistant_content or "")[:1000]
-            self._append_session_log(
-                session_id or self._session_id,
-                f"\n## Turn {self._turn_count} \u00b7 {ts}\n**User:** {u}\n\n**Assistant:** {a}\n",
-            )
+            self._log_turn_once(user_content, assistant_content, session_id or self._session_id)
         except Exception as exc:
             logger.warning("obsidian session log failed: %s", exc)
 
@@ -372,6 +403,11 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
     ) -> None:
         self._session_id = new_session_id or ""
         self._turn_count = 0
+        self._logged_turn_keys.clear()
+        try:
+            self._prompt_snapshot = self._build_snapshot()
+        except Exception:
+            self._prompt_snapshot = ""
 
     def get_tool_schemas(self) -> List[Dict[str, Any]]:
         return [_VAULT_MEMORY_SCHEMA]
@@ -467,6 +503,7 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
 
         if action == "reload":
             self._scan()
+            self._prompt_snapshot = self._build_snapshot()
             return '{"success": true, "note": "vault memory files rescanned"}'
 
         if action == "list_notes":
@@ -479,16 +516,24 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
                               ensure_ascii=False, indent=2)
 
         if action in {"append", "patch", "create_note"}:
+            _lock_cm = self._vault_lock()
+            _locked = _lock_cm.__enter__()
+            _drift_backups: List[str] = []
             try:
+                if not _locked:
+                    return '{"success": false, "error": "vault lock timeout (another writer holds it)"}'
                 if action == "append":
                     content = args.get("content")
                     if not isinstance(content, str) or not content.strip():
                         return '{"success": false, "error": "content is required"}'
                     target_path = _resolve_write_part(self._vault, args.get("target", "memory"), args.get("part"))
                     target_path.parent.mkdir(parents=True, exist_ok=True)
+                    _bak = self._drift_check(target_path)
+                    if _bak:
+                        _drift_backups.append(_bak)
                     old = target_path.read_text(encoding="utf-8-sig", errors="replace") if target_path.exists() else ""
                     sep = "" if not old or old.endswith("\n") else "\n"
-                    target_path.write_text(old + sep + content.rstrip("\n") + "\n", encoding="utf-8")
+                    self._atomic_write(target_path, old + sep + content.rstrip("\n") + "\n")
                 elif action == "patch":
                     old_text = args.get("old_text")
                     new_text = args.get("new_text")
@@ -508,9 +553,13 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
                     if len(hits) != 1:
                         return json.dumps({"success": False, "error": f"old_text matched {len(hits)} parts; expected exactly 1"}, ensure_ascii=False)
                     target_path, txt = hits[0]
+                    _bak = self._drift_check(target_path)
+                    if _bak:
+                        _drift_backups.append(_bak)
+                        txt = target_path.read_text(encoding="utf-8-sig", errors="replace")
                     if txt.count(old_text) != 1:
                         return json.dumps({"success": False, "error": f"old_text occurs {txt.count(old_text)} times in target"}, ensure_ascii=False)
-                    target_path.write_text(txt.replace(old_text, new_text), encoding="utf-8")
+                    self._atomic_write(target_path, txt.replace(old_text, new_text))
                 else:
                     target_path = _safe_note_path(self._vault, args.get("path"))
                     if target_path.exists() and not bool(args.get("overwrite", False)):
@@ -519,12 +568,18 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
                     content = args.get("content", "")
                     if not isinstance(content, str):
                         return '{"success": false, "error": "content must be a string"}'
-                    target_path.write_text(content, encoding="utf-8")
+                    _bak = self._drift_check(target_path)
+                    if _bak:
+                        _drift_backups.append(_bak)
+                    self._atomic_write(target_path, content)
                 self._scan()
                 return json.dumps({"success": True, "action": action, "path": str(target_path),
-                                   "bytes": target_path.stat().st_size}, ensure_ascii=False)
+                                   "bytes": target_path.stat().st_size,
+                                   "drift_backups": _drift_backups}, ensure_ascii=False)
             except Exception as exc:
                 return json.dumps({"success": False, "error": str(exc)}, ensure_ascii=False)
+            finally:
+                _lock_cm.__exit__(None, None, None)
 
         return '{"success": false, "error": "unknown action"}'
 
@@ -544,6 +599,7 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
             entries = []
             for t in texts:
                 entries.extend([e.strip("\n ") for e in t.split(ENTRY_DELIMITER) if e.strip("\n ")])
+            entries = list(dict.fromkeys(entries))
             return ENTRY_DELIMITER.join(entries) + (ENTRY_DELIMITER if entries else "")
         return "\n\n".join(texts)
 
@@ -551,7 +607,103 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
         text = self._read_target(target)
         if not text:
             return []
-        return [e for e in text.split(ENTRY_DELIMITER) if e.strip()]
+        return list(dict.fromkeys(e for e in text.split(ENTRY_DELIMITER) if e.strip()))
+
+    # -- integrity layer: lock, drift backup, atomic write -------------------
+
+    def _sig_of(self, path: Path) -> str:
+        try:
+            st = path.stat()
+            h = hashlib.sha256(path.read_bytes()).hexdigest()[:12]
+            return f"{st.st_mtime_ns}:{st.st_size}:{h}"
+        except OSError:
+            return "missing"
+
+    @contextmanager
+    def _vault_lock(self, timeout: float = 10.0):
+        lock_path = self._vault / ".obsidian-vault-memory.lock"
+        deadline = time.time() + timeout
+        fd = None
+        while time.time() < deadline:
+            try:
+                fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                os.write(fd, f"{os.getpid()} {time.time():.0f}".encode())
+                break
+            except FileExistsError:
+                try:
+                    if time.time() - lock_path.stat().st_mtime > 30:
+                        lock_path.unlink(missing_ok=True)
+                        continue
+                except OSError:
+                    pass
+                time.sleep(0.05)
+        try:
+            yield fd is not None
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                try:
+                    lock_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def _atomic_write(self, path: Path, text: str) -> None:
+        tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+
+    def _drift_check(self, path: Path) -> Optional[str]:
+        """If the file changed on disk since we last scanned/read it, snapshot
+        the current on-disk content under Memory/.drift-backups/ and return
+        its path. Caller must hold the vault lock."""
+        known = self._file_sigs.get(str(path))
+        if known is None or not path.exists():
+            return None
+        if self._sig_of(path) == known:
+            return None
+        try:
+            raw = path.read_text(encoding="utf-8-sig", errors="replace")
+            bak_dir = self._vault / "Memory" / ".drift-backups"
+            bak_dir.mkdir(parents=True, exist_ok=True)
+            ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+            bak = bak_dir / f"{ts}_{path.name}"
+            bak.write_text(raw, encoding="utf-8")
+            return str(bak)
+        except OSError as exc:
+            logger.warning("drift backup failed (%s): %s", path, exc)
+            return None
+
+    def _build_snapshot(self) -> str:
+        """Frozen, budget-capped, deduped system-prompt snapshot (built once
+        per session in initialize(); refreshed only on reload/session switch)."""
+        if not self.is_available():
+            return ""
+        budget = self._snapshot_budget_chars
+        sections: List[str] = []
+        omitted = 0
+        for tgt, header in (("memory", "MEMORY (Obsidian Vault)"), ("user", "USER PROFILE (Obsidian Vault)")):
+            entries = list(dict.fromkeys(self._entries(tgt)))
+            if not entries:
+                continue
+            kept: List[str] = []
+            for e in entries:
+                cost = len(e) + len(ENTRY_DELIMITER)
+                if cost <= budget:
+                    kept.append(e)
+                    budget -= cost
+                else:
+                    omitted += cost
+            if kept:
+                sections.append(header + "\n" + ENTRY_DELIMITER.join(kept))
+        if omitted:
+            sections.append(
+                f"[... snapshot capped at {self._snapshot_budget_chars} chars for token economy; "
+                f"~{omitted} chars omitted \u2014 full chains via vault_memory read, per-turn recall via prefetch]"
+            )
+        return ("\n" + "-" * 40 + "\n").join(sections)
 
     def _scan(self) -> None:
         for tgt in ["memory", "user", "agents"]:
@@ -562,7 +714,13 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
                 except OSError:
                     sig = ""
                 self._last_signature[f"{tgt}:{p.name}"] = sig
+                self._file_sigs[str(p)] = self._sig_of(p) if p.exists() else "missing"
 
 
 def register(ctx) -> None:
-    ctx.register_memory_provider(ObsidianVaultMemoryProvider())
+    provider = ObsidianVaultMemoryProvider()
+    ctx.register_memory_provider(provider)
+    try:
+        ctx.register_hook("post_llm_call", provider._on_post_llm_call)
+    except Exception:
+        pass

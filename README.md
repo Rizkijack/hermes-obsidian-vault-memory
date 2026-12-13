@@ -9,10 +9,12 @@ Your `MEMORY.md` / `USER.md` and long-running context documents (e.g. `AGENTS.md
 ## Features
 
 - **Vault-backed system prompt** — the full MEMORY and USER chains from the vault are injected into the system prompt at session start.
+- **Frozen, budget-capped snapshot** — the system-prompt block is built once per session (8000-char budget, duplicate entries deduped, overflow noted); refresh happens on reload or session switch. Full chains remain available via the `vault_memory` tool and per-turn recall.
 - **Multi-page contexts** — documents that outgrow one page continue in `_PartN` files; the provider reads every connected part seamlessly.
 - **`vault_memory` tool** — read status/chains, read one or all parts, append, patch (exactly-one-hit), and create notes. All writes are confined to the vault directory.
 - **Per-turn recall (`prefetch`)** — before each turn the provider tokenizes the user message, scores vault entries/sections (memory, user profile, AGENTS contexts), and injects the top matches under a small character budget.
-- **Automatic session logs** — completed turns are appended to `Sessions/auto/<date>_<session-id>.md` inside the vault, with a closing footer when the session ends. Only primary (non-subagent/cron) sessions are logged.
+- **Automatic session logs** — completed turns are appended to `Sessions/auto/<date>_<session-id>.md` inside the vault, with a closing footer when the session ends. Only primary (non-subagent/cron) sessions are logged. Capture rides the `post_llm_call` plugin hook and is deduplicated against the `sync_turn` provider path by content hash, so whichever path fires first wins and the other is a no-op.
+- **Write integrity** — `append`/`patch`/`create_note` run under a vault lock (`.obsidian-vault-memory.lock`, stale locks reclaimable after 30s), write atomically (temp file + rename), and snapshot the current on-disk content to `Memory/.drift-backups/` when a file changed externally since the provider last scanned it. Lock timeouts fail the write instead of racing.
 - **Zero dependencies** — Python standard library only.
 
 ## Install
@@ -82,7 +84,15 @@ Obsidian Vault/
 
 ## Known limitations
 
-- Automatic session logging rides Hermes' `sync_turn` / `on_session_end` provider hooks. In one-shot CLI sessions those hooks were observed not to fire (suspected caller-scope gating in newer Hermes builds); the per-turn recall and system-prompt injection are unaffected. Gateway *(long-running)* sessions are the intended environment.
+- Automatic session logging primarily rides the `post_llm_call` plugin hook (fired at turn finalize), deduplicated against the `sync_turn`/`on_session_end` provider hooks. In one-shot CLI sessions provider hooks were observed not to fire (suspected caller-scope gating in newer Hermes builds); the per-turn recall and system-prompt injection are unaffected. Gateway *(long-running)* sessions are the intended environment.
+
+## Tests
+
+```sh
+python -m unittest discover -s tests -v
+```
+
+The suite builds throwaway vaults in a temp directory (snapshot cap/dedupe, prefetch recall, turn-log deduplication, atomic writes, drift backups, patch ambiguity refusal, lock timeout, hook registration) and never touches a real vault.
 
 ## License
 

@@ -1,0 +1,245 @@
+"""Unit tests for the obsidian-vault-memory provider (v1.3.0).
+
+Isolated: every test builds a throwaway vault in a temp directory and
+points OBSIDIAN_VAULT_PATH at it. No real vault is touched.
+
+Run from the repo root:
+    python -m unittest discover -s tests -v
+"""
+
+import glob
+import importlib.util
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+DELIM = chr(10) + chr(167) + chr(10)  # "\n§\n" entry delimiter
+
+# Locate the hermes-agent checkout so `agent.memory_provider` imports.
+for _cand in (
+    os.environ.get("HERMES_AGENT_PATH", ""),
+    r"C:/Users/USER/AppData/Local/hermes/hermes-agent",
+    str(Path.home() / ".hermes" / "hermes-agent"),
+):
+    if _cand and Path(_cand).is_dir() and _cand not in sys.path:
+        sys.path.insert(0, _cand)
+
+_PLUGIN = Path(__file__).resolve().parents[1] / "__init__.py"
+_spec = importlib.util.spec_from_file_location("obsidian_vault_memory_plugin", _PLUGIN)
+mod = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(mod)
+
+E_RAM = "Device RAM budget: browser max one instance, check free RAM before launching"
+E_WALLET = "Wallet address for testing is 0x3b19C7158372Efa5A576618d6a26aA3E6c8dD9B2 in full"
+E_USER = "User prefers concise Indonesian responses for daily work"
+E_USER2 = "Second user fact about the project layout on the G drive"
+
+
+class VaultProviderCase(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self._old_env = os.environ.get("OBSIDIAN_VAULT_PATH")
+        self.addCleanup(self._restore_env)
+
+    def _restore_env(self):
+        if self._old_env is None:
+            os.environ.pop("OBSIDIAN_VAULT_PATH", None)
+        else:
+            os.environ["OBSIDIAN_VAULT_PATH"] = self._old_env
+
+    def make_vault(self, label, memory_entries, user_entries, agents_text=""):
+        vault = Path(self._tmp.name) / label
+        (vault / ".obsidian").mkdir(parents=True)
+        (vault / "Memory").mkdir(parents=True)
+        (vault / "Contexts").mkdir(parents=True)
+        (vault / "Memory" / "MEMORY.md").write_text(
+            DELIM.join(memory_entries), encoding="utf-8")
+        (vault / "Memory" / "USER.md").write_text(
+            DELIM.join(user_entries), encoding="utf-8")
+        if agents_text:
+            (vault / "Contexts" / "AGENTS.md").write_text(agents_text, encoding="utf-8")
+        return vault
+
+    def make_provider(self, vault, session_id="test-session-1"):
+        os.environ["OBSIDIAN_VAULT_PATH"] = str(vault)
+        p = mod.ObsidianVaultMemoryProvider()
+        p.initialize(session_id, agent_context="primary")
+        return p
+
+    def main_provider(self):
+        filler = ["filler entry number %d %s" % (i, "x" * 200) for i in range(60)]
+        vault = self.make_vault(
+            "mainvault",
+            [E_RAM, E_WALLET, E_RAM] + filler,
+            [E_USER, E_USER2],
+            agents_text=(
+                "# Rules\n\nLong agents section text about vault layout and memory "
+                "chains exceeding sixty characters for indexing purposes.\n\n"
+                "## Second\n\nAnother long section about deployment steps and "
+                "validation commands for the plugin repository sync process.\n"
+            ),
+        )
+        return self.make_provider(vault), vault
+
+    # -- snapshot -----------------------------------------------------------
+
+    def test_entry_delimiter_vendored(self):
+        self.assertEqual(mod.ENTRY_DELIMITER, DELIM)
+
+    def test_snapshot_capped_and_deduped(self):
+        p, _vault = self.main_provider()
+        block = p.system_prompt_block()
+        self.assertIn("MEMORY (Obsidian Vault)", block)
+        self.assertEqual(block.count(E_RAM), 1, "duplicate entry must be deduped")
+        self.assertIn("snapshot capped at 8000 chars", block)
+        self.assertLess(len(block), 8500)
+
+    def test_snapshot_small_vault_has_both_sections(self):
+        vault = self.make_vault("smallvault", [E_RAM, E_WALLET], [E_USER, E_USER2])
+        p = self.make_provider(vault)
+        block = p.system_prompt_block()
+        self.assertIn("MEMORY (Obsidian Vault)", block)
+        self.assertIn("USER PROFILE (Obsidian Vault)", block)
+        self.assertIn(E_USER, block)
+        self.assertNotIn("snapshot capped", block)
+
+    # -- prefetch -----------------------------------------------------------
+
+    def test_prefetch_recall_restored(self):
+        p, _vault = self.main_provider()
+        out = p.prefetch("device RAM budget browser")
+        self.assertIn("Device RAM budget", out)
+        p.queue_prefetch("wallet address testing")
+        self.assertIsNotNone(p.recall_status())
+
+    # -- turn logging dedupe -------------------------------------------------
+
+    def test_turn_log_dedupes_sync_turn_and_post_llm_call(self):
+        p, vault = self.main_provider()
+        p.sync_turn("halo unique user text alpha", "jawaban unik beta",
+                    session_id="test-session-1")
+        p._on_post_llm_call(session_id="test-session-1",
+                            user_message="halo unique user text alpha",
+                            assistant_response="jawaban unik beta")
+        logs = glob.glob(str(vault / "Sessions" / "auto" / "*test-session-1*"))
+        self.assertEqual(len(logs), 1)
+        content = Path(logs[0]).read_text(encoding="utf-8")
+        self.assertEqual(content.count("halo unique user text alpha"), 1)
+        self.assertEqual(content.count("## Turn 1"), 1)
+
+        # post_llm_call alone (list-style message parts) logs the next turn once
+        p._on_post_llm_call(session_id="test-session-1",
+                            user_message=[{"text": "second turn user gamma"}],
+                            assistant_response="second answer delta")
+        p.sync_turn("second turn user gamma", "second answer delta",
+                    session_id="test-session-1")
+        content = Path(logs[0]).read_text(encoding="utf-8")
+        self.assertEqual(content.count("second turn user gamma"), 1)
+        self.assertIn("## Turn 2", content)
+
+    # -- writes: append / patch / create_note --------------------------------
+
+    def _tool(self, p, args):
+        return json.loads(p.handle_tool_call("vault_memory", args))
+
+    def test_append_atomic_and_lock_released(self):
+        p, vault = self.main_provider()
+        res = self._tool(p, {"action": "append", "target": "memory",
+                             "content": "appended entry omega unique"})
+        self.assertTrue(res["success"], res)
+        text = (vault / "Memory" / "MEMORY.md").read_text(encoding="utf-8")
+        self.assertIn("appended entry omega unique", text)
+        self.assertEqual(list(vault.rglob("*.tmp.*")), [])
+        self.assertFalse((vault / ".obsidian-vault-memory.lock").exists())
+
+    def test_drift_backup_on_external_change(self):
+        p, vault = self.main_provider()
+        mem = vault / "Memory" / "MEMORY.md"
+        mem.write_text(mem.read_text(encoding="utf-8") + DELIM + "external drift entry zeta",
+                       encoding="utf-8")
+        res = self._tool(p, {"action": "append", "target": "memory",
+                             "content": "tool entry after drift"})
+        self.assertTrue(res["success"], res)
+        self.assertEqual(len(res.get("drift_backups", [])), 1, res)
+        self.assertTrue(Path(res["drift_backups"][0]).exists())
+        text = mem.read_text(encoding="utf-8")
+        self.assertIn("external drift entry zeta", text)
+        self.assertIn("tool entry after drift", text)
+
+    def test_patch_unique_ok_ambiguous_refused(self):
+        p, vault = self.main_provider()
+        self._tool(p, {"action": "append", "target": "memory",
+                       "content": "patchprobe unique target text"})
+        res = self._tool(p, {"action": "patch", "target": "memory",
+                             "old_text": "patchprobe unique target text",
+                             "new_text": "patchprobe replaced text"})
+        self.assertTrue(res["success"], res)
+
+        self._tool(p, {"action": "append", "target": "memory",
+                       "content": "ambiguousprobe ambiguousprobe"})
+        res = self._tool(p, {"action": "patch", "target": "memory",
+                             "old_text": "ambiguousprobe", "new_text": "zzz"})
+        self.assertFalse(res["success"], res)
+
+    def test_create_note_conflict_and_overwrite(self):
+        p, vault = self.main_provider()
+        res = self._tool(p, {"action": "create_note", "path": "Knowledge/note1.md",
+                             "content": "# hi"})
+        self.assertTrue(res["success"], res)
+        res = self._tool(p, {"action": "create_note", "path": "Knowledge/note1.md",
+                             "content": "# again"})
+        self.assertFalse(res["success"], res)
+        res = self._tool(p, {"action": "create_note", "path": "Knowledge/note1.md",
+                             "content": "# again", "overwrite": True})
+        self.assertTrue(res["success"], res)
+
+    def test_read_delimited_dedupes_entries(self):
+        p, _vault = self.main_provider()
+        res = self._tool(p, {"action": "read", "target": "memory"})
+        self.assertTrue(res["success"], res)
+        self.assertEqual(res["entries"].count(E_RAM), 1)
+
+    # -- lock -----------------------------------------------------------------
+
+    def test_vault_lock_acquire_and_timeout(self):
+        p, vault = self.main_provider()
+        lock = vault / ".obsidian-vault-memory.lock"
+        with p._vault_lock(timeout=1.0) as locked:
+            self.assertTrue(locked)
+            self.assertTrue(lock.exists())
+        self.assertFalse(lock.exists())
+
+        lock.write_text("99999 0", encoding="utf-8")  # fresh mtime: not stale
+        with p._vault_lock(timeout=0.3) as locked:
+            self.assertFalse(locked)
+        lock.unlink(missing_ok=True)
+
+    # -- registration -----------------------------------------------------------
+
+    def test_register_registers_provider_and_post_llm_call_hook(self):
+        class FakeCtx:
+            def __init__(self):
+                self.providers = []
+                self.hooks = []
+
+            def register_memory_provider(self, provider):
+                self.providers.append(provider)
+
+            def register_hook(self, name, fn):
+                self.hooks.append((name, fn))
+
+        ctx = FakeCtx()
+        mod.register(ctx)
+        self.assertEqual(len(ctx.providers), 1)
+        self.assertEqual(len(ctx.hooks), 1)
+        name, fn = ctx.hooks[0]
+        self.assertEqual(name, "post_llm_call")
+        self.assertIs(fn.__self__, ctx.providers[0])
+
+
+if __name__ == "__main__":
+    unittest.main()
