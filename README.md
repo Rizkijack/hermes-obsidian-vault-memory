@@ -4,12 +4,12 @@ Memory provider plugin for [Hermes Agent](https://github.com/NousResearch/hermes
 
 > **Naming note — which "Obsidian"?** "Obsidian" here refers to a *vault*: a folder of Markdown notes as used by the [Obsidian](https://obsidian.md) note-taking app (by Dynalist). This plugin is **not affiliated with Obsidian or Dynalist**, and the Obsidian desktop app is **not required or bundled** — only the vault folder matters (any Markdown folder following the layout below works; a `.obsidian` directory simply marks it as available). Not to be confused with the separate `obsidian-memory` dashboard plugin (different author, different purpose: browsing/editing notes from the Hermes dashboard) or the `mdvault` marketplace plugin (a different memory provider).
 
-Your `MEMORY.md` / `USER.md` and long-running context documents (e.g. `AGENTS.md`) live as ordinary Markdown notes in the vault and can span multiple interconnected parts (`MEMORY_Part2.md`, `MEMORY_Part3.md`, …) linked with Obsidian wikilinks. The provider loads the whole chain as one memory.
+Your `MEMORY.md` / `USER.md` and long-running context documents (e.g. `AGENTS.md`) live as ordinary Markdown notes in the vault and can span multiple interconnected parts (`MEMORY_Part2.md`, `MEMORY_Part3.md`, …) linked with Obsidian wikilinks. The provider reads the whole chain as one memory (the system-prompt snapshot itself is budget-capped; see Features).
 
 ## Features
 
-- **Vault-backed system prompt** — the full MEMORY and USER chains from the vault are injected into the system prompt at session start.
-- **Frozen, budget-capped snapshot** — the system-prompt block is built once per session (8000-char budget, duplicate entries deduped, overflow noted); refresh happens on reload or session switch. Full chains remain available via the `vault_memory` tool and per-turn recall.
+- **Vault-backed system prompt** — MEMORY and USER entries from the vault are injected into the system prompt at session start as a frozen, budget-capped snapshot (not the unbounded full chains; see the next bullet).
+- **Frozen, budget-capped snapshot** — the system-prompt block is built once per session (8000-char total budget split per section — memory floor 5500 chars, user floor 2500 chars, unused memory budget rolls over to the user section — duplicate entries deduped, overflow noted); refresh happens on reload or session switch. Full chains remain available via the `vault_memory` tool and per-turn recall.
 - **Multi-page contexts** — documents that outgrow one page continue in `_PartN` files; the provider reads every connected part seamlessly.
 - **`vault_memory` tool** — read status/chains, read one or all parts, append, patch (exactly-one-hit), and create notes. All writes are confined to the vault directory.
 - **Per-turn recall (`prefetch`)** — before each turn the provider tokenizes the user message, scores vault entries/sections (memory, user profile, AGENTS contexts), and injects the top matches under a small character budget.
@@ -85,6 +85,8 @@ Obsidian Vault/
 ## Known limitations
 
 - Automatic session logging primarily rides the `post_llm_call` plugin hook (fired at turn finalize), deduplicated against the `sync_turn`/`on_session_end` provider hooks. In one-shot CLI sessions provider hooks were observed not to fire (suspected caller-scope gating in newer Hermes builds); the per-turn recall and system-prompt injection are unaffected. Gateway *(long-running)* sessions are the intended environment.
+- The system-prompt snapshot is capped at 8000 chars total (per-section floors: memory 5500 / user 2500, with unused memory budget rolling over to user). Entries beyond the cap are omitted from the prompt — with the omission noted in the snapshot itself — but remain available in full via `vault_memory` read and per-turn prefetch recall.
+- Turn-log deduplication keys on the first 200 chars of user+assistant content plus the session id, so two genuinely identical consecutive turns collapse into a single log entry (by design, to keep the `post_llm_call` and `sync_turn` capture paths from double-logging the same turn).
 
 ## Tests
 
@@ -92,7 +94,7 @@ Obsidian Vault/
 python -m unittest discover -s tests -v
 ```
 
-The suite builds throwaway vaults in a temp directory (snapshot cap/dedupe, prefetch recall, turn-log deduplication, atomic writes, drift backups, patch ambiguity refusal, lock timeout, hook registration) and never touches a real vault.
+The suite builds throwaway vaults in a temp directory (snapshot cap/dedupe and per-section budget floors with rollover, user-floor starvation guard, prefetch recall, multi-part chain reads, status/list_parts/list_notes/reload actions, snapshot frozen-until-reload, path-traversal refusal on writes, turn-log deduplication, atomic writes, drift backups, patch ambiguity refusal, lock timeout, hook registration) and never touches a real vault.
 
 ## License
 

@@ -1,4 +1,4 @@
-"""Unit tests for the obsidian-vault-memory provider (v1.3.0).
+"""Unit tests for the obsidian-vault-memory provider (v1.3.1).
 
 Isolated: every test builds a throwaway vault in a temp directory and
 points OBSIDIAN_VAULT_PATH at it. No real vault is touched.
@@ -217,6 +217,122 @@ class VaultProviderCase(unittest.TestCase):
         with p._vault_lock(timeout=0.3) as locked:
             self.assertFalse(locked)
         lock.unlink(missing_ok=True)
+
+    # -- snapshot section budgets (v1.3.1) ------------------------------------
+
+    def test_snapshot_user_floor_not_starved_by_large_memory(self):
+        # Regression guard (v1.3.0 flaw): a MEMORY chain larger than the
+        # whole budget must not push the USER section out of the snapshot.
+        p, _vault = self.main_provider()
+        block = p.system_prompt_block()
+        self.assertIn("USER PROFILE (Obsidian Vault)", block)
+        self.assertIn(E_USER, block)
+        self.assertIn(E_USER2, block)
+        self.assertIn("snapshot capped at 8000 chars", block)  # memory overflow noted
+
+    def test_snapshot_section_caps_and_memory_rollover(self):
+        mem = ["memory anchor entry alpha unique"] + [
+            "memfiller%02d %s" % (i, "x" * 200) for i in range(60)]
+        usr = ["userentry%02d %s" % (i, "y" * 300) for i in range(20)]
+
+        # Memory fills its 5500 floor -> user capped at its 2500 floor.
+        vault = self.make_vault("sectvault", mem, usr)
+        p = self.make_provider(vault)
+        block = p.system_prompt_block()
+        self.assertIn("memory anchor entry alpha unique", block)
+        self.assertIn("memfiller00", block)
+        self.assertNotIn("memfiller59", block)
+        self.assertIn("userentry00", block)
+        self.assertNotIn("userentry19", block)
+        self.assertIn("snapshot capped at 8000 chars", block)
+
+        # Small memory -> unused budget rolls over, all user entries fit.
+        vault2 = self.make_vault("rollvault", ["memory anchor only entry here"], usr)
+        p2 = self.make_provider(vault2)
+        block2 = p2.system_prompt_block()
+        self.assertIn("userentry19", block2)
+        self.assertNotIn("snapshot capped", block2)
+
+    # -- multi-part chains (probe coverage, made permanent) -------------------
+
+    def test_multipart_chain_reads_all_parts(self):
+        vault = self.make_vault("multipartvault",
+                                ["entry alpha part one content here"], [E_USER])
+        (vault / "Memory" / "MEMORY_Part2.md").write_text(
+            "entry gamma from part two here", encoding="utf-8")
+        (vault / "Memory" / "MEMORY_Part3.md").write_text(
+            "entry delta from part three here", encoding="utf-8")
+        p = self.make_provider(vault)
+
+        combined = p._read_target("memory")
+        self.assertIn("entry alpha part one", combined)
+        self.assertIn("entry gamma from part two", combined)
+        self.assertIn("entry delta from part three", combined)
+
+        res = self._tool(p, {"action": "read", "target": "memory"})
+        self.assertTrue(res["success"], res)
+        self.assertEqual(res["total_parts"], 3)
+        for marker in ("entry alpha part one", "entry gamma from part two",
+                       "entry delta from part three"):
+            self.assertTrue(any(marker in e for e in res["entries"]), res["entries"])
+
+        lp = self._tool(p, {"action": "list_parts", "target": "memory"})
+        self.assertTrue(lp["success"], lp)
+        self.assertEqual(lp["total_parts"], 3)
+        self.assertEqual([x["filename"] for x in lp["parts"]],
+                         ["MEMORY.md", "MEMORY_Part2.md", "MEMORY_Part3.md"])
+
+        st = self._tool(p, {"action": "status"})
+        self.assertTrue(st["success"], st)
+        self.assertEqual(st["contexts"]["memory"]["total_parts"], 3)
+
+    def test_status_list_notes_reload_actions(self):
+        p, vault = self.main_provider()
+        st = self._tool(p, {"action": "status"})
+        self.assertTrue(st["success"], st)
+        self.assertIn("memory", st["contexts"])
+        self.assertIn("user", st["contexts"])
+
+        ln = self._tool(p, {"action": "list_notes"})
+        self.assertTrue(ln["success"], ln)
+        self.assertTrue(any(n.endswith("MEMORY.md") for n in ln["notes"]), ln)
+        self.assertTrue(any(n.endswith("USER.md") for n in ln["notes"]), ln)
+
+        user_file = vault / "Memory" / "USER.md"
+        user_file.write_text(
+            user_file.read_text(encoding="utf-8") + DELIM + "external reload entry epsilon",
+            encoding="utf-8")
+        res = self._tool(p, {"action": "reload"})
+        self.assertTrue(res["success"], res)
+        self.assertIn("external reload entry epsilon", p.system_prompt_block())
+
+    def test_snapshot_frozen_until_reload(self):
+        vault = self.make_vault("frozenvault", [E_RAM], [E_USER])
+        p = self.make_provider(vault)
+        before = p.system_prompt_block()
+        res = self._tool(p, {"action": "append", "target": "memory",
+                             "content": "frozen probe entry delta unique"})
+        self.assertTrue(res["success"], res)
+        self.assertEqual(p.system_prompt_block(), before)
+        self.assertNotIn("frozen probe entry delta unique", p.system_prompt_block())
+        res = self._tool(p, {"action": "reload"})
+        self.assertTrue(res["success"], res)
+        self.assertIn("frozen probe entry delta unique", p.system_prompt_block())
+
+    def test_path_traversal_refused_on_writes(self):
+        p, vault = self.main_provider()
+        bad = self._tool(p, {"action": "create_note", "path": "../evil.md",
+                             "content": "x"})
+        self.assertFalse(bad["success"], bad)
+        bad = self._tool(p, {"action": "create_note",
+                             "path": "Knowledge/../../evil2.md", "content": "x"})
+        self.assertFalse(bad["success"], bad)
+        bad = self._tool(p, {"action": "append", "target": "../evil",
+                             "content": "x"})
+        self.assertFalse(bad["success"], bad)
+        self.assertFalse((vault.parent / "evil.md").exists())
+        self.assertFalse((vault.parent / "evil2.md").exists())
+        self.assertFalse((vault / "evil.md").exists())
 
     # -- registration -----------------------------------------------------------
 

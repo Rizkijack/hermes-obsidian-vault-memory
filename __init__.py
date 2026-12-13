@@ -176,6 +176,10 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
         self._file_sigs: Dict[str, str] = {}
         self._prompt_snapshot = ""
         self._snapshot_budget_chars = 8000
+        # Per-section floors summing to the total budget: a large MEMORY
+        # chain must not starve the USER section (known v1.3.0 flaw).
+        # Unused memory budget rolls over to the user section.
+        self._snapshot_section_floors = {"memory": 5500, "user": 2500}
         self._logged_turn_keys: set = set()
         self._session_id = ""
         self._agent_context = ""
@@ -678,15 +682,20 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
 
     def _build_snapshot(self) -> str:
         """Frozen, budget-capped, deduped system-prompt snapshot (built once
-        per session in initialize(); refreshed only on reload/session switch)."""
+        per session in initialize(); refreshed only on reload/session switch).
+        Budget is allocated per section (memory floor 5500 / user floor 2500
+        of the 8000 total; unused memory budget rolls over to user) so a
+        large MEMORY chain cannot starve the USER profile section."""
         if not self.is_available():
             return ""
-        budget = self._snapshot_budget_chars
         sections: List[str] = []
         omitted = 0
+        rollover = 0
         for tgt, header in (("memory", "MEMORY (Obsidian Vault)"), ("user", "USER PROFILE (Obsidian Vault)")):
+            budget = self._snapshot_section_floors.get(tgt, self._snapshot_budget_chars) + rollover
             entries = list(dict.fromkeys(self._entries(tgt)))
             if not entries:
+                rollover = budget
                 continue
             kept: List[str] = []
             for e in entries:
@@ -696,6 +705,7 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
                     budget -= cost
                 else:
                     omitted += cost
+            rollover = budget
             if kept:
                 sections.append(header + "\n" + ENTRY_DELIMITER.join(kept))
         if omitted:
