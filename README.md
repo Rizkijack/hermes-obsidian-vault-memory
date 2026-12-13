@@ -12,7 +12,7 @@ Your `MEMORY.md` / `USER.md` and long-running context documents (e.g. `AGENTS.md
 - **Frozen, budget-capped snapshot** — the system-prompt block is built once per session (8000-char total budget split per section — memory floor 5500 chars, user floor 2500 chars, unused memory budget rolls over to the user section — duplicate entries deduped, overflow noted); refresh happens on reload or session switch. Full chains remain available via the `vault_memory` tool and per-turn recall.
 - **Multi-page contexts** — documents that outgrow one page continue in `_PartN` files; the provider reads every connected part seamlessly.
 - **`vault_memory` tool** — read status/chains, read one or all parts, append, patch (exactly-one-hit), and create notes. All writes are confined to the vault directory.
-- **Per-turn recall (`prefetch`)** — before each turn the provider tokenizes the user message, scores vault entries/sections (memory, user profile, AGENTS contexts), and injects the top-2 matches (≤400 chars each, ~800 chars per turn) so recall stays cheap in every request.
+- **Per-turn recall (`prefetch`)** — before each turn the provider tokenizes the user message, scores vault entries/sections (memory, user profile, AGENTS contexts), and injects the best-matching ≤400-char window of the top match (a second window only when its score reaches 30% of the winner's; near-duplicate chunks are skipped) — at most ~800 chars per turn, spent only on dense relevant slices.
 - **Automatic session logs** — completed turns are appended to `Sessions/auto/<date>_<session-id>.md` inside the vault, with a closing footer when the session ends. Only primary (non-subagent/cron) sessions are logged. Capture rides the `post_llm_call` plugin hook and is deduplicated against the `sync_turn` provider path by content hash, so whichever path fires first wins and the other is a no-op.
 - **Write integrity** — `append`/`patch`/`create_note` run under a vault lock (`.obsidian-vault-memory.lock`, stale locks reclaimable after 30s), write atomically (temp file + rename), and snapshot the current on-disk content to `Memory/.drift-backups/` when a file changed externally since the provider last scanned it. Lock timeouts fail the write instead of racing.
 - **Zero dependencies** — Python standard library only.
@@ -94,7 +94,7 @@ Obsidian Vault/
 python -m unittest discover -s tests -v
 ```
 
-The suite builds throwaway vaults in a temp directory (snapshot cap/dedupe and per-section budget floors with rollover, user-floor starvation guard, prefetch recall budget (top-2 x 400), multi-part chain reads, status/list_parts/list_notes/reload actions, snapshot frozen-until-reload, path-traversal refusal on writes, turn-log deduplication, atomic writes, drift backups, patch ambiguity refusal, lock timeout, hook registration) and never touches a real vault.
+The suite builds throwaway vaults in a temp directory (snapshot cap/dedupe and per-section budget floors with rollover, user-floor starvation guard, prefetch recall budget (top-2 x 400 best-matching windows, adaptive second chunk, near-duplicate skip), multi-part chain reads, status/list_parts/list_notes/reload actions, snapshot frozen-until-reload, path-traversal refusal on writes, turn-log deduplication, atomic writes, drift backups, patch ambiguity refusal, lock timeout, hook registration) and never touches a real vault.
 
 ## License
 

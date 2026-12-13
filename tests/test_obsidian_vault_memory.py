@@ -1,4 +1,4 @@
-"""Unit tests for the obsidian-vault-memory provider (v1.3.2).
+"""Unit tests for the obsidian-vault-memory provider (v1.3.3).
 
 Isolated: every test builds a throwaway vault in a temp directory and
 points OBSIDIAN_VAULT_PATH at it. No real vault is touched.
@@ -133,6 +133,38 @@ class VaultProviderCase(unittest.TestCase):
         for piece in (first, parts[1]):
             self.assertLessEqual(len(piece), len("[memory] ") + 400)
         self.assertLessEqual(len(out), len("Obsidian Vault recall:\n") + 2 * (len("[memory] ") + 400) + len("\n---\n"))
+
+    def test_snippet_window_finds_deep_match(self):
+        # v1.3.3: snippet is the best-matching 400-char window, not the head.
+        p, _vault = self.main_provider()
+        text = "filler head starts here " + ("q" * 500) + " needleterm haystacksegment tail"
+        snip = p._snippet(text, {"needleterm", "haystacksegment"})
+        self.assertIn("needleterm", snip)
+        self.assertIn("haystacksegment", snip)
+        self.assertLessEqual(len(snip), 400)
+        self.assertFalse(snip.startswith("filler head"))
+
+    def test_prefetch_skips_uncompetitive_second_chunk(self):
+        # v1.3.3: a second chunk far below the winner's score is not injected.
+        strong = "zebraunique " * 10 + "strongwinner marker text here"
+        weak = "zebraunique once only weakloser entry text"
+        vault = self.make_vault("adaptivevault", [strong, weak], [E_USER])
+        p = self.make_provider(vault)
+        out = p.prefetch("zebraunique")
+        self.assertEqual(p._recall_count, 1)
+        self.assertIn("strongwinner", out)
+        self.assertNotIn("weakloser", out)
+
+    def test_prefetch_dedupes_near_identical_chunks(self):
+        # v1.3.3: near-duplicate chunks spend the budget only once.
+        dup = "dupquery start " + ("sameprefix " * 30)
+        other = "dupquery differenttail " + ("othervalue " * 30)
+        vault = self.make_vault("dedupvault", [dup, dup, other], [E_USER])
+        p = self.make_provider(vault)
+        out = p.prefetch("dupquery")
+        self.assertEqual(p._recall_count, 2)
+        self.assertEqual(out.count("dupquery start"), 1)
+        self.assertIn("differenttail", out)
 
     # -- turn logging dedupe -------------------------------------------------
 

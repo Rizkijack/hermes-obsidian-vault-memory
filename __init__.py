@@ -269,6 +269,38 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
         toks += [ch for ch in low if "\u4e00" <= ch <= "\u9fff" or "\u3040" <= ch <= "\u30ff" or "\uac00" <= ch <= "\ud7a3"]
         return toks
 
+    def _snippet(self, text: str, terms) -> str:
+        """Best-matching window of at most _prefetch_chunk_chars chars.
+
+        Head truncation wastes the budget when the matching terms sit deep
+        in a long entry. Candidate windows are anchored on term occurrences;
+        the winner maximizes distinct query terms in-window, then capped
+        term frequency (earliest start breaks ties) — the densest relevant
+        slice per injected char.
+        """
+        limit = self._prefetch_chunk_chars
+        if len(text) <= limit:
+            return text
+        low = text.lower()
+        starts = set()
+        for t in terms:
+            pos = low.find(t)
+            seen = 0
+            while pos != -1 and seen < 20:
+                starts.add(min(max(pos - 60, 0), len(text) - limit))
+                seen += 1
+                pos = low.find(t, pos + 1)
+        if not starts:
+            return text[:limit]
+        best_start, best_key = 0, (-1, -1)
+        for s in starts:
+            win = low[s:s + limit]
+            key = (sum(1 for t in terms if t in win),
+                   sum(min(win.count(t), 5) for t in terms))
+            if key > best_key or (key == best_key and s < best_start):
+                best_start, best_key = s, key
+        return text[best_start:best_start + limit]
+
     def prefetch(self, query: str, *, session_id: str = "") -> str:
         if not self.is_available():
             self._recall_count = 0
@@ -290,11 +322,26 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
             if score > 0:
                 scored.append((score, c))
         scored.sort(key=lambda x: x[0], reverse=True)
-        top = [c for _, c in scored[: self._prefetch_top_k]]
+        # Diversity + competitiveness: skip near-duplicate chunks, and only
+        # spend context on a second chunk when its score reaches 30% of the
+        # winner's — maximum relevance per injected char.
+        top: List[Dict[str, str]] = []
+        seen_keys = set()
+        top_score = scored[0][0] if scored else 0
+        for sc, c in scored:
+            if len(top) >= self._prefetch_top_k:
+                break
+            if top and sc < max(1, 0.3 * top_score):
+                break
+            key = " ".join(c["text"][:120].lower().split())
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            top.append(c)
         self._recall_count = len(top)
         if not top:
             return ""
-        pieces = [f"[{c['src']}] {c['text'][: self._prefetch_chunk_chars]}" for c in top]
+        pieces = [f"[{c['src']}] {self._snippet(c['text'], terms)}" for c in top]
         return "Obsidian Vault recall:\n" + "\n---\n".join(pieces)
 
     def queue_prefetch(self, query: str, *, session_id: str = "") -> None:
