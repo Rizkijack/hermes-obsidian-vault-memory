@@ -180,6 +180,11 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
         # chain must not starve the USER section (known v1.3.0 flaw).
         # Unused memory budget rolls over to the user section.
         self._snapshot_section_floors = {"memory": 5500, "user": 2500}
+        # Per-turn prefetch budget (v1.3.2, lowered from top-3 x 650 chars):
+        # at most 2 chunks x 400 chars are injected per turn (~800 chars
+        # total) so recall does not inflate every request's context.
+        self._prefetch_top_k = 2
+        self._prefetch_chunk_chars = 400
         self._logged_turn_keys: set = set()
         self._session_id = ""
         self._agent_context = ""
@@ -285,11 +290,11 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
             if score > 0:
                 scored.append((score, c))
         scored.sort(key=lambda x: x[0], reverse=True)
-        top = [c for _, c in scored[:3]]
+        top = [c for _, c in scored[: self._prefetch_top_k]]
         self._recall_count = len(top)
         if not top:
             return ""
-        pieces = [f"[{c['src']}] {c['text'][:650]}" for c in top]
+        pieces = [f"[{c['src']}] {c['text'][: self._prefetch_chunk_chars]}" for c in top]
         return "Obsidian Vault recall:\n" + "\n---\n".join(pieces)
 
     def queue_prefetch(self, query: str, *, session_id: str = "") -> None:

@@ -1,4 +1,4 @@
-"""Unit tests for the obsidian-vault-memory provider (v1.3.1).
+"""Unit tests for the obsidian-vault-memory provider (v1.3.2).
 
 Isolated: every test builds a throwaway vault in a temp directory and
 points OBSIDIAN_VAULT_PATH at it. No real vault is touched.
@@ -115,6 +115,24 @@ class VaultProviderCase(unittest.TestCase):
         self.assertIn("Device RAM budget", out)
         p.queue_prefetch("wallet address testing")
         self.assertIsNotNone(p.recall_status())
+
+    def test_prefetch_budget_reduced_top2_x400(self):
+        # v1.3.2: at most 2 chunks x 400 chars per turn (was top-3 x 650).
+        entries = []
+        for i in range(5):
+            entries.append("alphaunique marker%02d %s" % (i, "z" * 600))
+        vault = self.make_vault("prefetchbudget", entries, [E_USER])
+        p = self.make_provider(vault)
+        out = p.prefetch("alphaunique marker")
+        self.assertTrue(p._prefetch_top_k == 2, p._prefetch_top_k)
+        self.assertTrue(p._prefetch_chunk_chars == 400, p._prefetch_chunk_chars)
+        self.assertEqual(p._recall_count, 2)
+        parts = out.split("\n---\n")
+        self.assertEqual(len(parts), 2)
+        first = parts[0].split("\n", 1)[1] if "\n" in parts[0] else parts[0]
+        for piece in (first, parts[1]):
+            self.assertLessEqual(len(piece), len("[memory] ") + 400)
+        self.assertLessEqual(len(out), len("Obsidian Vault recall:\n") + 2 * (len("[memory] ") + 400) + len("\n---\n"))
 
     # -- turn logging dedupe -------------------------------------------------
 
